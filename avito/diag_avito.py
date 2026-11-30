@@ -24,8 +24,19 @@ print("token:", "ok" if client.get_token() else "нет")
 me = call("self", "GET", "/core/v1/accounts/self")
 uid = me.json().get("id") if me is not None and me.ok else 164940381
 call("tariff", "GET", "/tariff/info/1")
-chats = call("chats_v2", "GET", f"/messenger/v2/accounts/{uid}/chats", params={"limit": 1})
-if chats is not None and chats.ok and chats.json().get("chats"):
-    cid = chats.json()["chats"][0]["id"]
-    call("messages_v3", "GET", f"/messenger/v3/accounts/{uid}/chats/{cid}/messages", params={"limit": 1})
+import datetime  # noqa: E402
+chats = call("chats_v2", "GET", f"/messenger/v2/accounts/{uid}/chats", params={"limit": 30})
+for i, ch in enumerate((chats.json().get("chats") or []) if chats is not None and chats.ok else []):
+    try:
+        r = requests.get(f"{client.BASE_URL}/messenger/v3/accounts/{uid}/chats/{ch['id']}/messages",
+                         headers={"Authorization": "Bearer " + client.get_token()}, params={"limit": 1}, timeout=30)
+        code = r.status_code
+    except Exception as e:  # noqa: BLE001
+        code = type(e).__name__
+    ctx = (ch.get("context") or {}).get("type", "?")
+    created = datetime.datetime.fromtimestamp(ch.get("created", 0)).strftime("%d.%m.%Y")
+    upd = datetime.datetime.fromtimestamp(ch.get("updated", 0)).strftime("%d.%m %H:%M")
+    last = ch.get("last_message") or {}
+    print(f"chat#{i:02d} messages_v3={code} context={ctx} created={created} updated={upd} "
+          f"last_dir={last.get('direction', '?')} last_type={last.get('type', '?')}")
 call("balance", "GET", f"/core/v1/accounts/{uid}/balance/")
