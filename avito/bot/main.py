@@ -2692,6 +2692,37 @@ AMO_WAIT = timedelta(minutes=3)
 _amo_searched = {}  # row_id -> когда последний раз искали
 
 
+def _amo_stage_report() -> str:
+    """Клиенты за 7 дней: сделка, её этап и ответственный; есть ли будущая/недавняя запись на пробный."""
+    names = {}
+    for p in amo_crm.pipelines():
+        for st in p["statuses"]:
+            names[st["id"]] = st["name"]
+    names.update({amo_crm.WON: "Успешно реализовано", amo_crm.LOST: "Закрыто и не реализовано"})
+    now = datetime.now(MSK)
+    booked = {}
+    for b in sheets.get_bookings():
+        dt = _parse_msk(b.get("Когда пробный урок", ""))
+        if dt and dt >= now - timedelta(days=3):
+            booked[(b.get("chat_id") or "").strip()] = dt
+            booked[(b.get("Имя") or "").strip().lower().split(" ")[0]] = dt
+    lines = []
+    for c in sheets.all_contacts():
+        seen = _parse_msk(f"{c.get('Дата', '')} {c.get('Время', '')}")
+        if not seen or now - seen > timedelta(days=7) or not c.get("chat_id"):
+            continue
+        lead = _amo_lead(c["id"])
+        dt = booked.get(c["chat_id"]) or booked.get((c.get("Имя") or "").strip().lower().split(" ")[0])
+        if not lead:
+            lines.append(f"• {c.get('Имя')} ({c.get('Город')}): СДЕЛКИ НЕТ" + (" [skip]" if sheets.get_state(f"amo_skip_{c['id']}", "") else ""))
+            continue
+        full = amo_crm._get(f"leads/{lead}")
+        stage = names.get(full.get("status_id"), str(full.get("status_id")))
+        warn = " ⚠️ записан на пробный, а этап раньше" if dt and stage in ("Новая заявка", "Квалифицирован") else ""
+        lines.append(f"• {c.get('Имя')} ({c.get('Город')}): #{lead} {stage}" + (f" · пробный {dt:%d.%m %H:%M}" if dt else "") + warn)
+    return "\n".join(lines) or "клиентов за неделю нет"
+
+
 def amo_duplicates_check() -> None:
     """Бот создал сделку сам, а интеграция Avito потом завела вторую — говорим Роману (не удаляем: удаление — только
     по его прямой просьбе). Проверяем 6 часов после создания, раз в 10 минут."""
@@ -3052,6 +3083,50 @@ def refresh_pending_once(user_id: int) -> None:
                        when=(c["Дата"], c["Время"]), allow_auto=False)
 
 
+_phase = {}
+
+
+def _timed(name: str, fn, *args) -> None:
+    t = time.time()
+    try:
+        fn(*args)
+    except Exception as e:
+        _note_error(name, e)
+    finally:
+        _phase[name] = round(time.time() - t, 1)
+
+
+def _housekeeping(user_id: int) -> None:
+    """Всё, кроме ответов клиентам: запись из чатов, напоминания, лист записей, календарь, amoCRM. Между шагами —
+    быстрая проверка новых сообщений, чтобы клиент не ждал, пока идёт долгая работа с amoCRM."""
+    _timed("запись из Avito", avito_link_bookings, user_id)
+    _timed("напоминания", _trial_reminders, user_id)
+    _quick_messages(user_id)
+    _timed("лист записей", booking_rows_check)
+    _timed("возврат записей", restore_erased_bookings, user_id)
+    _timed("календарь", gcal_sync)
+    _quick_messages(user_id)
+    for name, fn, args in (("amo: разовые", amo_sync_bookings_once, ()), ("amo: поля", amo_fields_once, (user_id,)),
+                           ("amo: ручные записи", amo_manual_bookings, (user_id,)), ("amo: удаление", amo_remove_once, ()),
+                           ("amo: сделки", amo_catch_up, (user_id,)), ("amo: дубли", amo_duplicates_check, ()),
+                           ("amo: история", amo_history_backfill_once, (user_id,)), ("amo: имена", amo_rename_once, ()),
+                           ("amo: после пробного", _amo_trial_followups, ())):
+        _timed(name, fn, *args)
+    _quick_messages(user_id)
+
+
+_last_quick = [0.0]
+QUICK_EVERY = 20  # секунд: так часто смотрим новые сообщения, даже посреди долгой проверки
+
+
+def _quick_messages(user_id: int) -> None:
+    if time.time() - _last_quick[0] < QUICK_EVERY:
+        return
+    _last_quick[0] = time.time()
+    _timed("новые сообщения", check_new_avito_messages, user_id)
+    _timed("автоответы", process_due_autos, user_id)
+
+
 def _run_avito_check(user_id: int) -> None:
     t = time.time()
     try:
@@ -3060,33 +3135,12 @@ def _run_avito_check(user_id: int) -> None:
             maybe_morning_summary()
         except Exception as e:
             _note_error("утренняя сводка", e)
+        _last_quick[0] = time.time()
+        _phase.clear()
+        t0 = time.time()
         check_new_avito_messages(user_id)
-        try:
-            avito_link_bookings(user_id)
-        except Exception as e:
-            _note_error("запись из Avito", e)
-        try:
-            _trial_reminders(user_id)
-        except Exception as e:
-            _note_error("напоминания о пробном", e)
-        try:
-            booking_rows_check()
-            restore_erased_bookings(user_id)
-        except Exception as e:
-            _note_error("проверка листа записей", e)
-        gcal_sync()
-        try:
-            amo_sync_bookings_once()
-            amo_fields_once(user_id)
-            amo_manual_bookings(user_id)
-            amo_remove_once()
-            amo_catch_up(user_id)
-            amo_duplicates_check()
-            amo_history_backfill_once(user_id)
-            amo_rename_once()
-            _amo_trial_followups()
-        except Exception as e:
-            _note_error("amoCRM (пробные)", e)
+        _phase["новые сообщения"] = round(time.time() - t0, 1)
+        _housekeeping(user_id)
     except Exception as e:
         print("ERROR avito check:", traceback.format_exc())
         _note_error("проверка Avito", e)
@@ -3103,8 +3157,10 @@ def _run_avito_check(user_id: int) -> None:
     _stats["last_check"] = time.time()
     _stats["check_secs"] = time.time() - t
     s = tg.stats
+    slow = ", ".join(f"{k} {v:g}" for k, v in sorted(_phase.items(), key=lambda x: -x[1]) if v >= 1)
     sheets.set_state("last_alive", f"{_now()} ({_stats['host']}) | Telegram: запросов {s['calls']}, "
-                                   f"не прошло {s['fails']}, медленных {s['slow']}, макс {s['max_secs']:.1f} с")
+                                   f"не прошло {s['fails']}, медленных {s['slow']}, макс {s['max_secs']:.1f} с"
+                                   f" | цикл {_stats['check_secs']:.0f} с" + (f" ({slow})" if slow else ""))
 
 
 # ---------- главный цикл ----------
@@ -3190,6 +3246,10 @@ def main() -> None:
                 sheets.set_state("amo_owners", f"{_now()}\n{amo_crm.owners_report()}")
             except Exception as e:
                 sheets.set_state("amo_owners", f"{_now()}: ошибка {str(e)[:200]}")
+            try:  # 03.12: этапы сделок за неделю против записей на пробный — только чтение, для проверки
+                sheets.set_state("amo_stage_report", f"{_now()}\n" + _amo_stage_report())
+            except Exception as e:
+                sheets.set_state("amo_stage_report", f"{_now()}: ошибка {str(e)[:200]}")
         if amo_crm.ready():
             sheets.set_state("amo_fields_diag", f"{_now()}: {amo_crm.ensure_fields()}")
             sheets.set_state("amo_fields_report", f"{_now()}\n" + amo_crm.fields_report())
@@ -3227,8 +3287,9 @@ def main() -> None:
         remaining = deadline - time.time()
         # к следующей проверке Avito просыпаемся вовремя, но нажатия кнопок long-poll отдаёт мгновенно
         until_check = AVITO_CHECK_INTERVAL - (time.time() - last_avito_check)
+        until_quick = QUICK_EVERY - (time.time() - _last_quick[0])
         try:
-            poll_timeout = int(max(0, min(25, remaining, until_check))) if RUN_SECONDS else 0
+            poll_timeout = int(max(0, min(25, remaining, until_check, until_quick))) if RUN_SECONDS else 0
             offset = process_telegram_updates(user_id, offset, poll_timeout)
             process_due_autos(user_id)
         except Exception as e:
@@ -3237,8 +3298,11 @@ def main() -> None:
             time.sleep(2)
 
         if time.time() - last_avito_check >= AVITO_CHECK_INTERVAL:
-            _run_avito_check(user_id)
+            # 03.12: интервал — от НАЧАЛА проверки (раньше от конца: долгая проверка + 60 с ожидания)
             last_avito_check = time.time()
+            _run_avito_check(user_id)
+        elif last_avito_check and RUN_SECONDS:
+            _quick_messages(user_id)  # новые сообщения клиентов — каждые 20 секунд, а не раз в цикл
 
         if time.time() >= deadline:
             break
