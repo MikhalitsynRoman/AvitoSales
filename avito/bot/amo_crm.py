@@ -312,6 +312,31 @@ def rename_default(lead_id: int, name: str, city: str, label: str = "") -> str:
     return "переименовал"
 
 
+_chat_cache = {}  # lead_id -> (когда проверяли, есть ли чат)
+
+
+def has_chat(lead_id: int) -> bool:
+    """Есть ли у сделки (или её контакта) переписка из чата Avito от интеграции — тогда заметки бота с текстом
+    сообщений не нужны: чат и так виден в карточке (слева клиент, справа мы). Кэш на час."""
+    at, yes = _chat_cache.get(lead_id, (0, False))
+    if yes or time.time() - at < 3600:
+        return yes
+    lead = _get(f"leads/{lead_id}", {"with": "contacts"})
+    found = False
+    for entity, ids in (("lead", [lead_id]), ("contact", [c["id"] for c in ((lead.get("_embedded") or {})
+                                                                            .get("contacts") or [])])):
+        for i in ids:
+            data = _get("events", {"filter[entity]": entity, "filter[entity_id][]": i, "limit": 1,
+                                   "filter[type][]": ["incoming_chat_message", "outgoing_chat_message"]})
+            if (data.get("_embedded") or {}).get("events"):
+                found = True
+                break
+        if found:
+            break
+    _chat_cache[lead_id] = (time.time(), found)
+    return found
+
+
 def chat_info(lead_id: int) -> str:
     """Только чтение (04.12, проверка): есть ли в сделке переписка из чата Avito (события чата у сделки или её
     контакта), кто её завёл (тег бота) и когда."""
@@ -368,7 +393,7 @@ def find_lead(name: str, phone: str | None, first_note: str, stage: str = "new",
     if not lead_id and create_city is not None:
         return _create_lead(name, create_city, phone, contact_id, first_note, stage, label)
     if not lead_id and how != "ambiguous":
-        _log_match(f"«{name}»: сделки от интеграции Avito пока нет — жду её, через 3 минуты создам сам")
+        _log_match(f"«{name}»: сделки от интеграции Avito пока нет — жду её, через 10 минут создам сам")
         return None
     stats["created"] += 1  # в /status: «нашёл сделок»
     try:

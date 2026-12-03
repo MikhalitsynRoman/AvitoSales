@@ -945,7 +945,8 @@ def _send_to_client(user_id: int, row_id: str, text: str, status: str) -> bool:
         lead = _amo_lead(row_id)
         if lead:
             who = "Бот ответил сам" if "бот сам" in status else "Ответ из Telegram"
-            _amo_safe("ответ клиенту", amo_crm.note, lead, f"{who} в Avito:\n{text}")
+            if not _amo_safe("чат в сделке", amo_crm.has_chat, lead):
+                _amo_safe("ответ клиенту", amo_crm.note, lead, f"{who} в Avito:\n{text}")
         if ZOOM_MARK in text:
             _log_trial_booking(row_id, v, text)
     return True
@@ -1142,7 +1143,8 @@ def _book_do(user_id: int, row_id: str, v: dict, dt: datetime, send: bool, messa
                                          _book_only(row_id, (f"✅ Записан(а) на {dt:%d.%m %H:%M}", "noop")))
         lead = _amo_lead(row_id)
         if lead:
-            _amo_safe("ответ клиенту", amo_crm.note, lead, f"Ответ из Telegram в Avito:\n{text}")
+            if not _amo_safe("чат в сделке", amo_crm.has_chat, lead):
+                _amo_safe("ответ клиенту", amo_crm.note, lead, f"Ответ из Telegram в Avito:\n{text}")
     try:
         _log_booking(v["Имя"], phone or "—", v["chat_id"], when, v["Категория"])
     except Exception as e:
@@ -2577,7 +2579,8 @@ def _amo_message(row_id: str, is_new: bool, name: str, city: str, category: str,
                 return
             sheets.set_state(f"amo_{row_id}", str(lead))
         else:
-            amo_crm.note(lead, f"Клиент пишет в Avito:\n{client_text}")
+            if not amo_crm.has_chat(lead):  # чат интеграции и так виден в карточке — не дублируем заметкой
+                amo_crm.note(lead, f"Клиент пишет в Avito:\n{client_text}")
             if _amo_label(a):  # класс/экзамен стали известны позже — дописываем в название сделки
                 amo_crm.rename_default(lead, name, city, _amo_label(a))
         written = _amo_written(row_id)
@@ -2702,7 +2705,8 @@ AMO_RETRY = 120  # секунд между поисками сделки инт�
 # 03.12, Роман: «чтобы все клиенты сразу в амо появлялись». Интеграция Avito заводит сделку с опозданием (Дарья:
 # написала 18:58, сделка интеграции — 19:45), а бот считал 15 минут от ПОСЛЕДНЕГО сообщения: пока клиент пишет,
 # отсчёт начинался заново. Теперь — 3 минуты от первого сообщения клиента (state amo_first_{row}).
-AMO_WAIT = timedelta(minutes=3)
+AMO_WAIT = timedelta(minutes=10)  # 04.12: сделка интеграции несёт чат Avito (слева клиент, справа мы) — даём ей
+# время; бот создаёт свою (без чата) только если интеграция за 10 минут сделку не завела
 _amo_searched = {}  # row_id -> когда последний раз искали
 
 
