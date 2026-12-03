@@ -2845,6 +2845,14 @@ def amo_catch_up(user_id: int) -> None:
                                       "создавал. Привяжите вручную или напишите мне, какая.")
         if _amo_lead(row_id) and amo_crm.stats["made"] > made_before:
             sheets.set_state(f"amo_mine_{row_id}", f"{_amo_lead(row_id)}|{int(time.time())}")
+            # 04.12: чат Avito в карточке сделки даёт только интеграция — если она не успела, Роману одно
+            # предупреждение в день, чтобы проверил amoМаркет → Avito
+            if sheets.get_state("amo_integr_alert", "") != today_str():
+                sheets.set_state("amo_integr_alert", today_str())
+                tg.send_message(ADMIN_ID, f"📇 Интеграция Avito за 10 минут не завела сделку для {c.get('Имя', '')} "
+                                          f"({c.get('Город', '')}) — создал её сам (#{_amo_lead(row_id)}), но без чата: "
+                                          "переписка будет только заметками. Проверьте в amoCRM: amoМаркет → Avito — "
+                                          "подключена ли интеграция и нет ли ошибки.")
             _amo_safe("переписка в сделку", _amo_history_note, row_id, _amo_lead(row_id), dialog, c.get("Имя", ""))
         booking = next((b for b in reversed(sheets.get_bookings()) if (b.get("chat_id") or "").strip() == chat), None)
         dt = _parse_msk(norm_when(booking.get("Когда пробный урок", ""))) if booking else None
