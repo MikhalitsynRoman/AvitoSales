@@ -2723,6 +2723,39 @@ def _amo_stage_report() -> str:
     return "\n".join(lines) or "клиентов за неделю нет"
 
 
+_amo_reconciled = [0.0]
+
+
+def amo_reconcile_bookings() -> None:
+    """03.12: Дарина записана на 01.12 17:30, а сделка осталась на «Квалифицирован» — запись была раньше, чем бот
+    связал клиента со сделкой. Раз в 10 минут: у каждой записи на пробный (вчера и позже) со связанной сделкой этап
+    не раньше «Назначен пробный урок». advance двигает только вперёд и не трогает закрытые/другие воронки."""
+    if not _amo_on() or not amo_crm.ready() or time.time() - _amo_reconciled[0] < 600:
+        return
+    _amo_reconciled[0] = time.time()
+    now = datetime.now(MSK)
+    for b in sheets.get_bookings():
+        when = norm_when(b.get("Когда пробный урок", ""))
+        dt = _parse_msk(when)
+        chat = (b.get("chat_id") or "").strip()
+        if not dt or dt < now - timedelta(days=1) or not chat.startswith("u2i-"):
+            continue
+        c = sheets.find_contact_by_chat(chat)
+        if not c:
+            continue
+        v = c["values"]
+        first = (v.get("Имя") or "").strip().lower().split()[:1]
+        if first and (b.get("Имя") or "").strip().lower().split()[:1] not in ([], first):
+            continue  # в строке чужой chat_id (строку перезаписали руками)
+        lead = _amo_lead(v["id"])
+        key = f"amorec_{lead}_{dt:%d%m%H%M}"
+        if not lead or sheets.get_state(key, ""):
+            continue
+        sheets.set_state(key, _now())
+        if amo_crm.advance(lead, "booked") == "перевёл":
+            amo_crm.note(lead, f"Записан на пробный урок: {when} (мск). Этап поставлен при сверке с листом записей.")
+
+
 def amo_duplicates_check() -> None:
     """Бот создал сделку сам, а интеграция Avito потом завела вторую — говорим Роману (не удаляем: удаление — только
     по его прямой просьбе). Проверяем 6 часов после создания, раз в 10 минут."""
@@ -3108,7 +3141,7 @@ def _housekeeping(user_id: int) -> None:
     _quick_messages(user_id)
     for name, fn, args in (("amo: разовые", amo_sync_bookings_once, ()), ("amo: поля", amo_fields_once, (user_id,)),
                            ("amo: ручные записи", amo_manual_bookings, (user_id,)), ("amo: удаление", amo_remove_once, ()),
-                           ("amo: сделки", amo_catch_up, (user_id,)), ("amo: дубли", amo_duplicates_check, ()),
+                           ("amo: сделки", amo_catch_up, (user_id,)), ("amo: дубли", amo_duplicates_check, ()), ("amo: сверка записей", amo_reconcile_bookings, ()),
                            ("amo: история", amo_history_backfill_once, (user_id,)), ("amo: имена", amo_rename_once, ()),
                            ("amo: после пробного", _amo_trial_followups, ())):
         _timed(name, fn, *args)
