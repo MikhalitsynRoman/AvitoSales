@@ -3298,6 +3298,17 @@ def main() -> None:
                 sheets.set_state("amo_stage_report", f"{_now()}\n" + _amo_stage_report())
             except Exception as e:
                 sheets.set_state("amo_stage_report", f"{_now()}: ошибка {str(e)[:200]}")
+            try:  # 04.12: видна ли в сделках переписка из чата Avito (интеграция) — только чтение
+                rows = []
+                for c in sheets.all_contacts()[-25:]:
+                    lead = _amo_lead(c.get("id", ""))
+                    if lead:
+                        rows.append(f"• {c.get('Имя')} ({c.get('Город')}) #{lead}: {amo_crm.chat_info(lead)}")
+                uns = amo_crm._get("leads/unsorted", {"limit": 50})
+                rows.append(f"Неразобранное: {len((uns.get('_embedded') or {}).get('unsorted', []))}")
+                sheets.set_state("amo_chat_report", f"{_now()}\n" + "\n".join(rows))
+            except Exception as e:
+                sheets.set_state("amo_chat_report", f"{_now()}: ошибка {str(e)[:200]}")
         if amo_crm.ready():
             sheets.set_state("amo_fields_diag", f"{_now()}: {amo_crm.ensure_fields()}")
             sheets.set_state("amo_fields_report", f"{_now()}\n" + amo_crm.fields_report())

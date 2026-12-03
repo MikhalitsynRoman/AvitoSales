@@ -312,6 +312,24 @@ def rename_default(lead_id: int, name: str, city: str, label: str = "") -> str:
     return "переименовал"
 
 
+def chat_info(lead_id: int) -> str:
+    """Только чтение (04.12, проверка): есть ли в сделке переписка из чата Avito (события чата у сделки или её
+    контакта), кто её завёл (тег бота) и когда."""
+    lead = _get(f"leads/{lead_id}", {"with": "contacts"})
+    tags = [t.get("name") for t in ((lead.get("_embedded") or {}).get("tags") or [])]
+    contacts = [c["id"] for c in ((lead.get("_embedded") or {}).get("contacts") or [])]
+    counts = {}
+    for entity, ids in (("lead", [lead_id]), ("contact", contacts)):
+        for i in ids:
+            data = _get("events", {"filter[entity]": entity, "filter[entity_id][]": i, "limit": 100,
+                                   "filter[type][]": ["incoming_chat_message", "outgoing_chat_message"]})
+            for ev in (data.get("_embedded") or {}).get("events", []):
+                counts[ev.get("type")] = counts.get(ev.get("type"), 0) + 1
+    who = "бот" if TAG in tags else "интеграция/вручную"
+    return (f"завёл: {who}, создана {time.strftime('%d.%m %H:%M', time.localtime(lead.get('created_at', 0)))}, "
+            f"чат: входящих {counts.get('incoming_chat_message', 0)}, исходящих {counts.get('outgoing_chat_message', 0)}")
+
+
 def later_duplicates(name: str, own_id: int) -> list[tuple[int, str]]:
     """Сделки интеграции Avito, появившиеся у того же клиента ПОСЛЕ сделки бота (дубли). Только чтение."""
     own = _get(f"leads/{own_id}")
