@@ -2578,6 +2578,11 @@ def _amo_message(row_id: str, is_new: bool, name: str, city: str, category: str,
             if not lead:
                 return
             sheets.set_state(f"amo_{row_id}", str(lead))
+            if (not sheets.get_state("amo_integr_ok", "") and amo_crm.match_log
+                    and "создал сам" not in amo_crm.match_log[-1] and amo_crm.has_chat(lead)):
+                sheets.set_state("amo_integr_ok", _now())  # один раз: интеграция снова заводит сделки с чатом
+                tg.send_message(ADMIN_ID, f"✅ Интеграция Avito снова работает: сделка {name} ({city}) #{lead} пришла "
+                                          "с чатом — в карточке слева пишет клиент, справа мы.")
         else:
             if not amo_crm.has_chat(lead):  # чат интеграции и так виден в карточке — не дублируем заметкой
                 amo_crm.note(lead, f"Клиент пишет в Avito:\n{client_text}")
