@@ -312,6 +312,26 @@ def rename_default(lead_id: int, name: str, city: str, label: str = "") -> str:
     return "переименовал"
 
 
+def later_duplicates(name: str, own_id: int) -> list[tuple[int, str]]:
+    """Сделки интеграции Avito, появившиеся у того же клиента ПОСЛЕ сделки бота (дубли). Только чтение."""
+    own = _get(f"leads/{own_id}")
+    since = (own.get("created_at") or 0) - 600
+    n = _norm(name)
+    out = []
+    data = _get("contacts", {"query": name, "with": "leads", "limit": 50})
+    for c in (data.get("_embedded") or {}).get("contacts", []):
+        if _norm(c.get("name")) != n:
+            continue
+        for lead in (c.get("_embedded") or {}).get("leads", []):
+            if lead["id"] == own_id:
+                continue
+            full = _get(f"leads/{lead['id']}")
+            if (full.get("pipeline_id") == _pipe["id"] and full.get("status_id") not in (WON, LOST)
+                    and (full.get("created_at") or 0) >= since and DEFAULT_NAME_RE.match(full.get("name") or "")):
+                out.append((full["id"], full.get("name") or ""))
+    return out
+
+
 def find_lead(name: str, phone: str | None, first_note: str, stage: str = "new",
               client_text: str = "", taken: set = frozenset(), create_city: str | None = None,
               near_ts: float | None = None, city: str = "", label: str = "") -> int | None:
@@ -330,7 +350,7 @@ def find_lead(name: str, phone: str | None, first_note: str, stage: str = "new",
     if not lead_id and create_city is not None:
         return _create_lead(name, create_city, phone, contact_id, first_note, stage, label)
     if not lead_id and how != "ambiguous":
-        _log_match(f"«{name}»: сделки от интеграции Avito пока нет — жду её, через 15 минут создам сам")
+        _log_match(f"«{name}»: сделки от интеграции Avito пока нет — жду её, через 3 минуты создам сам")
         return None
     stats["created"] += 1  # в /status: «нашёл сделок»
     try:

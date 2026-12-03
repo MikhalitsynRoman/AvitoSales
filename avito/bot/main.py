@@ -2684,9 +2684,41 @@ def _amo_history_note(row_id: str, lead: int, dialog: list[dict], name: str) -> 
     sheets.set_state(f"amo_hist_{row_id}", _now())
 
 
-AMO_RETRY = 600  # секунд между поисками сделки интеграции для одного клиента
-AMO_WAIT = timedelta(minutes=15)  # столько ждём сделку от интеграции Avito, потом создаём сами
+AMO_RETRY = 120  # секунд между поисками сделки интеграции для одного клиента
+# 03.12, Роман: «чтобы все клиенты сразу в амо появлялись». Интеграция Avito заводит сделку с опозданием (Дарья:
+# написала 18:58, сделка интеграции — 19:45), а бот считал 15 минут от ПОСЛЕДНЕГО сообщения: пока клиент пишет,
+# отсчёт начинался заново. Теперь — 3 минуты от первого сообщения клиента (state amo_first_{row}).
+AMO_WAIT = timedelta(minutes=3)
 _amo_searched = {}  # row_id -> когда последний раз искали
+
+
+def amo_duplicates_check() -> None:
+    """Бот создал сделку сам, а интеграция Avito потом завела вторую — говорим Роману (не удаляем: удаление — только
+    по его прямой просьбе). Проверяем 6 часов после создания, раз в 10 минут."""
+    if not _amo_on() or not amo_crm.ready():
+        return
+    for key, (_, value) in list(sheets._load_state().items()):
+        if not key.startswith("amo_mine_") or "|" not in str(value):
+            continue
+        row_id = key[len("amo_mine_"):]
+        lead, ts = str(value).split("|", 1)
+        if time.time() - int(ts) > 6 * 3600 or time.time() - _amo_dup_checked.get(row_id, 0) < 600:
+            continue
+        _amo_dup_checked[row_id] = time.time()
+        c = sheets.get_contact_by_id(row_id)
+        if not c:
+            continue
+        v = c["values"]
+        for dup, dname in _amo_safe("поиск дублей", amo_crm.later_duplicates, v.get("Имя", ""), int(lead)) or []:
+            if sheets.get_state(f"amo_dup_{dup}", ""):
+                continue
+            sheets.set_state(f"amo_dup_{dup}", _now())
+            tg.send_message(ADMIN_ID, f"📇 {v.get('Имя', '')} ({v.get('Город', '')}): интеграция Avito завела вторую "
+                                      f"сделку #{dup} «{dname}», а бот уже вёл сделку #{lead}. Дубль я не трогаю — "
+                                      f"удалите его в amoCRM или напишите мне «удали дубли».")
+
+
+_amo_dup_checked = {}
 
 
 def amo_catch_up(user_id: int) -> None:
@@ -2705,6 +2737,11 @@ def amo_catch_up(user_id: int) -> None:
                 or _amo_lead(row_id) or sheets.get_state(f"amo_skip_{row_id}", "")
                 or time.time() - _amo_searched.get(row_id, 0) < AMO_RETRY):
             continue
+        first = _parse_msk(sheets.get_state(f"amo_first_{row_id}", ""))
+        if not first:
+            first = seen
+            sheets.set_state(f"amo_first_{row_id}", f"{seen:%d.%m.%Y %H:%M}")
+        seen = min(seen, first)  # ждём от первого сообщения клиента, а не от последнего
         if done >= 5:  # не больше 5 за проверку: остальных — через минуту
             break
         done += 1
@@ -2725,6 +2762,7 @@ def amo_catch_up(user_id: int) -> None:
                                       "с таким именем, не понял, какая этого клиента, — поля не заполнил и вторую не "
                                       "создавал. Привяжите вручную или напишите мне, какая.")
         if _amo_lead(row_id) and amo_crm.stats["made"] > made_before:
+            sheets.set_state(f"amo_mine_{row_id}", f"{_amo_lead(row_id)}|{int(time.time())}")
             _amo_safe("переписка в сделку", _amo_history_note, row_id, _amo_lead(row_id), dialog, c.get("Имя", ""))
         booking = next((b for b in reversed(sheets.get_bookings()) if (b.get("chat_id") or "").strip() == chat), None)
         dt = _parse_msk(norm_when(booking.get("Когда пробный урок", ""))) if booking else None
@@ -3043,6 +3081,7 @@ def _run_avito_check(user_id: int) -> None:
             amo_manual_bookings(user_id)
             amo_remove_once()
             amo_catch_up(user_id)
+            amo_duplicates_check()
             amo_history_backfill_once(user_id)
             amo_rename_once()
             _amo_trial_followups()
