@@ -691,7 +691,12 @@ def _text_hash(text: str) -> str:
 
 def _avito_send(user_id: int, chat_id: str, text: str) -> dict:
     """Все сообщения бота клиентам — только здесь: так бот знает, какие сообщения в чате его."""
-    res = avito_client.send_message(user_id, chat_id, text) or {}
+    try:
+        res = avito_client.send_message(user_id, chat_id, text) or {}
+    except Exception as e:
+        if "402" in str(e):
+            _locked[chat_id] = time.time()
+        raise
     key = f"bs_{chat_id[:24]}"
     try:
         mine = json.loads(sheets.get_state(key, "") or "[]")
@@ -746,13 +751,29 @@ HUMAN_WAIT = 15 * 60
 HISTORY_ON_CARD = 8
 
 
+# 03.12: Avito закрыл API мессенджера без подписки — примерно на половину чатов отвечает 402 «Перейдите на подписку
+# с API мессенджера, чтобы получить доступ к чатам». В таком чате бот не может ни прочитать переписку, ни написать:
+# не отвечаем по одному последнему сообщению, а говорим Роману ответить самому (и даём текст напоминания).
+_locked = {}  # chat_id -> когда Avito ответил 402
+LOCKED_STUB = "Перейдите на подписку с API мессенджера"
+LOCKED_WHY = ("🔒 Avito не даёт боту доступ к этому чату — нужна подписка «API мессенджера». Бот видит только последнее "
+              "сообщение и не может ответить. Ответьте клиенту сами в Avito: ")
+
+
+def _is_locked(chat_id: str) -> bool:
+    return time.time() - _locked.get(chat_id, 0) < 3600
+
+
 def _load_dialog(user_id: int, chat_id: str) -> list[dict]:
     """Переписка с клиентом из Avito, от старых сообщений к новым (системные помечены)."""
     try:
         raw = avito_client.get_messages(user_id, chat_id, limit=40).get("messages", [])
     except Exception as e:
+        if "402" in str(e):
+            _locked[chat_id] = time.time()
         _note_error("переписка Avito", e)
         return []
+    _locked.pop(chat_id, None)
     return [{"direction": m.get("direction"), "text": (m.get("content") or {}).get("text") or "",
              "created": m.get("created", 0), "system": m.get("type") == "system", "id": m.get("id", "")}
             for m in reversed(raw)]
@@ -2288,6 +2309,12 @@ def _trial_reminders(user_id: int) -> None:
             try:
                 _avito_send(user_id, chat, text)
             except Exception as e:
+                if "402" in str(e):
+                    sheets.set_state(key, f"не отправлено (Avito 402): {_now()}")
+                    tg.send_message(ADMIN_ID, f"🔔 Не могу напомнить {name} о пробном {dt:%d.%m в %H:%M}: Avito закрыл боту "
+                                              "этот чат (нужна подписка «API мессенджера»). Напомните, пожалуйста, сами — "
+                                              f"{AVITO_CHAT_URL.format(chat)}\n\nТекст можно скопировать:\n{text}")
+                    continue
                 _reminded.discard(key)  # не ушло — попробуем при следующей проверке, пока окно не прошло
                 _note_error("напоминание о пробном", e)
                 continue
@@ -2838,7 +2865,12 @@ def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_i
                    slots_text: str, title: str = "Новое сообщение на Avito", when: tuple | None = None,
                    allow_auto: bool = True) -> None:
     # смотрим всю переписку, а не одно последнее сообщение: класс, цель, о чём уже договорились
+    if LOCKED_STUB in (last_text or ""):
+        last_text = "(текст скрыт Avito — нужна подписка «API мессенджера»)"
     dialog = _load_dialog(user_id, chat_id) or [{"direction": "in", "text": last_text, "created": time.time()}]
+    locked = _is_locked(chat_id)
+    if locked:
+        allow_auto = False  # по одному последнему сообщению не отвечаем, да и отправить Avito не даст
     a = analyze_dialog(dialog)
     client_text = a["batch_text"] or last_text
     category = category_text(a)
@@ -2900,6 +2932,8 @@ def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_i
         card_text += f"\n\n✋ Нужен ваш ответ: {why}"
     if ai and ai.get("think"):  # Роману видно, как модель поняла переписку и почему ответила так
         card_text += f"\n\n🧠 Как понял переписку: {ai['think']}"
+    if locked:
+        card_text += "\n\n" + LOCKED_WHY + AVITO_CHAT_URL.format(chat_id)
     # без задержки отменять нечего — кнопки обычные (останутся, только если отправка вдруг не удалась)
     buttons = _auto_buttons(row_id) if auto_ok and (AUTO_DELAY or wait_due) else _card_buttons(row_id)
     sent = tg.send_message(ADMIN_ID, card_text, reply_markup=buttons)
