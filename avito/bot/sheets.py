@@ -313,6 +313,49 @@ def update_contact_status(row_id: str, status: str, new_draft: str | None = None
 
 
 _bookings = None  # строки листа «Записаны на пробный» (в памяти, как и остальные листы)
+
+
+def tidy_bookings(sort_key) -> tuple[int, int]:
+    """04.12, Роман: «каждую ночь — сортировка по дате пробного и без пустых строк». Удаляет строки без имени и без
+    времени (остаётся только chat_id/«—» — так выглядят строки, очищенные руками), затем сортирует остальные по
+    sort_key(«Когда пробный урок») средствами Google (строки переезжают вместе с цветами и пометками).
+    Сортируем через временный столбец справа и сразу его удаляем. Возвращает (удалено строк, всего записей)."""
+    global _bookings
+    ss = _spreadsheet()
+    ws = ss.worksheet(BOOKINGS_SHEET)
+    vals = ws.get_all_values()
+    if len(vals) < 2:
+        return 0, 0
+    head = vals[0]
+    iw, ina = head.index("Когда пробный урок"), head.index("Имя")
+    empty = [i for i, r in enumerate(vals) if i > 0 and not r[iw].strip()
+             and not r[ina].strip().strip("—").strip()]
+    if empty:
+        ss.batch_update({"requests": [{"deleteDimension": {"range": {
+            "sheetId": ws.id, "dimension": "ROWS", "startIndex": i, "endIndex": i + 1}}}
+            for i in sorted(empty, reverse=True)]})
+        vals = ws.get_all_values()
+    n, ncol = len(vals), len(head)
+    keys = [sort_key(r[iw]) for r in vals[1:]]
+    if n > 2 and keys != sorted(keys):
+        if ws.col_count < ncol + 1:
+            ws.add_cols(1)
+        try:
+            ss.batch_update({"requests": [
+                {"updateCells": {"range": {"sheetId": ws.id, "startRowIndex": 1, "endRowIndex": n,
+                                           "startColumnIndex": ncol, "endColumnIndex": ncol + 1},
+                                 "rows": [{"values": [{"userEnteredValue": {"stringValue": k}}]} for k in keys],
+                                 "fields": "userEnteredValue"}},
+                {"sortRange": {"range": {"sheetId": ws.id, "startRowIndex": 1, "endRowIndex": n,
+                                         "startColumnIndex": 0, "endColumnIndex": ncol + 1},
+                               "sortSpecs": [{"dimensionIndex": ncol, "sortOrder": "ASCENDING"}]}}]})
+        finally:
+            ws = ss.worksheet(BOOKINGS_SHEET)
+            if ws.col_count > ncol:
+                ss.batch_update({"requests": [{"deleteDimension": {"range": {
+                    "sheetId": ws.id, "dimension": "COLUMNS", "startIndex": ncol, "endIndex": ws.col_count}}}]})
+    _bookings = None  # перечитаем лист при следующем обращении
+    return len(empty), n - 1
 _bookings_head = list(BOOKINGS_HEADERS)  # порядок колонок в листе: 16.11 «Класс/цель» перенесли во 2-й столбец
 
 

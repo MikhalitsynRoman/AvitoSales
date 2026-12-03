@@ -1800,6 +1800,20 @@ def morning_summary_text() -> str:
     return "\n".join(lines)
 
 
+def maybe_tidy_bookings() -> None:
+    """Каждую ночь после 3:00 — порядок в листе «Записаны на пробный» (sheets.tidy_bookings)."""
+    today = today_str()
+    if datetime.now(MSK).hour < 3 or _same_day(sheets.get_state("tidy_date", ""), today):
+        return
+    sheets.set_state("tidy_date", today)  # сначала отметка: при сбое не повторяем каждую минуту
+
+    def key(raw: str) -> str:
+        dt = _parse_msk(raw)
+        return dt.strftime("%Y-%m-%d %H:%M") if dt else "9999 " + (raw or "")
+    removed, total = sheets.tidy_bookings(key)
+    sheets.set_state("tidy_last", f"{_now()}: удалил пустых строк {removed}, записей {total}, отсортировал по дате")
+
+
 def maybe_morning_summary() -> None:
     """Сводка раз в день с 9:00 — если её ещё не было в утреннем сообщении о расписании."""
     today = today_str()
@@ -3168,6 +3182,7 @@ def _run_avito_check(user_id: int) -> None:
             maybe_morning_summary()
         except Exception as e:
             _note_error("утренняя сводка", e)
+        _timed("порядок в листе записей", maybe_tidy_bookings)
         _last_quick[0] = time.time()
         _phase.clear()
         t0 = time.time()
