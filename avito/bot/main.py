@@ -339,7 +339,8 @@ def _free_on(d, now, booked: set, taken: list) -> list[str]:
     busy = _calendar_busy()
     out = []
     for s in expand_slots(day_slots_text(d)):
-        if is_past(d, s, now) or booking_key(d, s) in booked:
+        # 05.12: на сегодня — не раньше чем через 40 минут: клиенту и Роману нужно время подготовиться
+        if is_past(d, s, now, margin_min=40) or booking_key(d, s) in booked:
             continue
         start = datetime.strptime(booking_key(d, s), "%d.%m.%Y %H:%M").replace(tzinfo=MSK)
         if any(abs((start - t).total_seconds()) < 1800 for t in taken):
