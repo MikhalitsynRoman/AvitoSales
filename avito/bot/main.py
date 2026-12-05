@@ -313,6 +313,14 @@ def day_slots_text(d) -> str:
     """Часы на день: на сегодня — то, что Роман прислал утром (если прислал), иначе — недельное расписание.
     Расписание по датам (slots_only) — только до своей даты until, дальше снова недельное."""
     if _calendar_mode():
+        # 05.12, Роман: «на понедельник пробные не ставь, только на вечер 21:30» — часы по дням недели
+        # (state cal_days {"0": "21:30-22:00"}, команда /hours пн 21:30), иначе общие рабочие часы
+        try:
+            by_day = json.loads(sheets.get_state("cal_days", "") or "{}")
+        except ValueError:
+            by_day = {}
+        if str(d.weekday()) in by_day:
+            return by_day[str(d.weekday())]
         return sheets.get_state("cal_hours", "") or CAL_HOURS_DEFAULT
     o = slots_override()
     if o is not None and d <= (_override_until() or d):
@@ -1567,14 +1575,32 @@ def handle_message(user_id: int, msg: dict) -> None:
         return
 
     if text.startswith("/hours"):
-        body = text[len("/hours"):].strip().replace(" ", "")
-        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?", body)
-        if m:
-            h1, m1, h2, m2 = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
-            sheets.set_state("cal_hours", f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}")
-        tg.send_message(ADMIN_ID, f"🕐 Рабочие часы для пробных: {sheets.get_state('cal_hours', '') or CAL_HOURS_DEFAULT}. "
-                                  "Внутри них свободным считаю всё, что не занято в Google Календаре (и «Учебе»).\n"
-                                  "Изменить: /hours 11-22")
+        raw = text[len("/hours"):].strip()
+        try:
+            by_day = json.loads(sheets.get_state("cal_days", "") or "{}")
+        except ValueError:
+            by_day = {}
+        days = parse_week(raw) if re.search(r"[а-яё]", raw.lower()) else {}
+        if days:  # «/hours пн 21:30» — отдельные часы для дня недели; «/hours пн сброс» — как все дни
+            for wd, slots in days.items():
+                by_day[str(wd)] = slots
+            sheets.set_state("cal_days", json.dumps(by_day, ensure_ascii=False))
+        elif re.search(r"(пн|вт|ср|чт|пт|сб|вс).*сброс", raw.lower()):
+            for k, v in {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}.items():
+                if k in raw.lower():
+                    by_day.pop(str(v), None)
+            sheets.set_state("cal_days", json.dumps(by_day, ensure_ascii=False))
+        else:
+            m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?", raw.replace(" ", ""))
+            if m:
+                h1, m1, h2, m2 = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
+                sheets.set_state("cal_hours", f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}")
+        names = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+        special = "; ".join(f"{names[int(k)]}: {v}" for k, v in sorted(by_day.items()))
+        tg.send_message(ADMIN_ID, f"🕐 Рабочие часы для пробных: {sheets.get_state('cal_hours', '') or CAL_HOURS_DEFAULT}"
+                                  + (f", отдельно — {special}" if special else "")
+                                  + ". Внутри них свободным считаю всё, что не занято в Google Календаре (и «Учебе»).\n"
+                                    "Изменить: /hours 11-22 · /hours пн 21:30 · /hours пн сброс")
         return
 
     if text.startswith("/gcal"):
