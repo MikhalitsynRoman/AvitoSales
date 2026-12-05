@@ -88,6 +88,11 @@ def create_event(cal_id: str, start, title: str, description: str) -> str:
     return data["id"]
 
 
+import re  # noqa: E402
+
+OFF_RE = re.compile(r"выходн|отпуск|болею|болезн|отгул|не\s*работаю|занят\s+весь\s+день", re.I)
+
+
 def _parse_dt(v: dict) -> datetime | None:
     s = (v or {}).get("dateTime")
     if not s:
@@ -110,8 +115,15 @@ def busy_events(cal_id: str, start: datetime, end: datetime, skip_ids: set = fro
             if ev.get("status") == "cancelled" or ev.get("transparency") == "transparent" or ev.get("id") in skip_ids:
                 continue
             s, e = _parse_dt(ev.get("start")), _parse_dt(ev.get("end"))
+            title = (ev.get("summary") or "Занято").strip()[:60]
+            if not s and (ev.get("start") or {}).get("date") and OFF_RE.search(title):
+                # 05.12: событие на весь день «Выходной», «Отпуск», «Болею» — весь день занят
+                d0 = datetime.fromisoformat(ev["start"]["date"]).replace(tzinfo=start.tzinfo)
+                d1 = datetime.fromisoformat((ev.get("end") or {}).get("date") or ev["start"]["date"]).replace(
+                    tzinfo=start.tzinfo)
+                s, e = d0, max(d1, d0 + timedelta(days=1))
             if s and e and e > s:
-                out.append({"start": s, "end": e, "title": (ev.get("summary") or "Занято").strip()[:60]})
+                out.append({"start": s, "end": e, "title": title})
         token = data.get("nextPageToken")
         if not token:
             break

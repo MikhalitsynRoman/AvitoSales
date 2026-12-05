@@ -41,6 +41,7 @@ HELP_TEXT = (
     "/status — работает ли бот, заявки и записи за сегодня, свободные окна\n"
     "/schedule — неделя картинкой, как в Google Календаре: свободные окна и записанные пробные\n"
     "/gcal — пробные из таблицы сами появляются в вашем Google Календаре (/gcal ID_календаря — подключить)\n"
+    "/hours 11-22 — рабочие часы для пробных: свободное время бот берёт из Google Календаря внутри этих часов\n"
     "/auto on | /auto off — отвечать клиентам самому (в понятных ситуациях) или только через вас\n"
     "/ai on | /ai off — отвечать по смыслу через DeepSeek или только по правилам\n"
     "/amo on | /amo off — вести заявки сделками в amoCRM («Продажа курса») или нет\n"
@@ -62,7 +63,7 @@ MEMBER_HELP = (
     "Роман видит, что вы отправили клиентам. Настройки и доступы меняет только он."
 )
 # команды, которые меняют настройки бота, — только для Романа
-OWNER_ONLY = ("/auto", "/ai", "/amo", "/week", "/zoom", "/price", "/team", "/gcal")
+OWNER_ONLY = ("/auto", "/ai", "/amo", "/week", "/zoom", "/price", "/team", "/gcal", "/hours")
 
 # Статистика процесса для /status (в памяти, сбрасывается при перезапуске)
 _stats = {"started": "", "host": "", "last_check": 0.0, "check_secs": 0.0, "avito_fails": 0, "errors": []}
@@ -298,9 +299,21 @@ def _override_until():
         return None
 
 
+CAL_HOURS_DEFAULT = "11:00-22:00"
+
+
+def _calendar_mode() -> bool:
+    """05.12, Роман: «моё расписание смотри из Google Календаря — там всё есть, оттуда бери свободное время».
+    Если календарь подключён, свободно всё, что внутри рабочих часов (/hours, по умолчанию 11:00–22:00) и не занято
+    событиями календаря (и «Учебы»); старое недельное расписание (/week) не используется."""
+    return bool(sheets.get_state("gcal_id", "")) and sheets.get_state("avail_mode", "calendar") == "calendar"
+
+
 def day_slots_text(d) -> str:
     """Часы на день: на сегодня — то, что Роман прислал утром (если прислал), иначе — недельное расписание.
     Расписание по датам (slots_only) — только до своей даты until, дальше снова недельное."""
+    if _calendar_mode():
+        return sheets.get_state("cal_hours", "") or CAL_HOURS_DEFAULT
     o = slots_override()
     if o is not None and d <= (_override_until() or d):
         return o.get(d.strftime("%d.%m.%Y"), "")
@@ -312,7 +325,7 @@ def day_slots_text(d) -> str:
 def schedule(exclude: frozenset = frozenset()) -> dict | None:
     """Свободные окна по 30 минут на ближайшие дни {дата: [...]}: без занятых и прошедших (+15 мин на ответ).
     None — расписания нет совсем (ни недельного, ни на сегодня): тогда бот спрашивает клиента, когда удобно."""
-    if not week_slots() and not today_slots():
+    if not week_slots() and not today_slots() and not _calendar_mode():
         return None
     now = datetime.now(MSK)
     booked = booked_set(exclude)
@@ -1552,6 +1565,17 @@ def handle_message(user_id: int, msg: dict) -> None:
         send_schedule(chat_id)
         return
 
+    if text.startswith("/hours"):
+        body = text[len("/hours"):].strip().replace(" ", "")
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?", body)
+        if m:
+            h1, m1, h2, m2 = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
+            sheets.set_state("cal_hours", f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}")
+        tg.send_message(ADMIN_ID, f"🕐 Рабочие часы для пробных: {sheets.get_state('cal_hours', '') or CAL_HOURS_DEFAULT}. "
+                                  "Внутри них свободным считаю всё, что не занято в Google Календаре (и «Учебе»).\n"
+                                  "Изменить: /hours 11-22")
+        return
+
     if text.startswith("/gcal"):
         _gcal_command(text[len("/gcal"):].strip())
         return
@@ -1905,6 +1929,17 @@ def check_new_avito_messages(user_id: int) -> None:
         item = chat.get("context", {}).get("value", {})
         city = (item.get("location") or {}).get("title", "—")
         last_text = (last.get("content") or {}).get("text", "")
+        if last.get("type") in ("voice", "image", "video", "file", "location") or not (last_text or "").strip():
+            # 05.12 Виктория прислала голосовые — бот их не слышит и трижды переспросил одно и то же
+            kind = {"voice": "🎤 голосовое", "image": "🖼 фото", "video": "🎬 видео", "file": "📎 файл",
+                    "location": "📍 геолокация"}.get(last.get("type"), "сообщение без текста")
+            if avito_msg_id in _notified_msgs:
+                continue
+            _notified_msgs.add(avito_msg_id)
+            _notify_client(user_id, chat["id"], name, city, avito_msg_id, f"[{kind} — бот не может прочитать]",
+                           slots_text, title=f"Клиент прислал {kind}", allow_auto=False)
+            seen_ids.add(avito_msg_id)
+            continue
         # Одно сообщение клиента — одна карточка, что бы ни случилось с таблицей: 08.11 из-за сбоя записи
         # в таблицу бот не узнавал заявку и присылал её каждую минуту (~1500 карточек).
         if avito_msg_id in _notified_msgs:
