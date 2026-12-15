@@ -77,9 +77,20 @@ STATE_HEADERS = ["key", "value"]
 # Правки, сделанные в таблице руками, бот увидит после перезапуска (не реже раза в час).
 
 
+# 14.12: в 05:48 бот завис на 14 часов — повтор запроса к таблице после ConnectionError так и не вернулся.
+# У gspread по умолчанию нет таймаута (ждёт ответа вечно). Теперь: 10 с на соединение, 60 с на ответ;
+# Timeout ловится _with_retries выше и повторяется, как обрыв связи.
+GOOGLE_TIMEOUT = (10, 60)
+
+
 def _client():
     creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
-    return gspread.authorize(creds)
+    client = gspread.authorize(creds)
+    if hasattr(client, "set_timeout"):
+        client.set_timeout(GOOGLE_TIMEOUT)
+    else:  # старые gspread 5.x без set_timeout читают атрибут timeout
+        client.timeout = GOOGLE_TIMEOUT
+    return client
 
 
 _sheet_cache = {}
