@@ -240,8 +240,9 @@ def validate(result: dict, schedule: dict | None, a: dict | None = None) -> tupl
     action = result.get("action")
     # 16.12: клиент сам назвал день или время — отвечаем про них, «сегодня» не навязываем
     client_named = bool(a and (a.get("day") or TIME_RE.search(a.get("batch_text") or "")))
-    if action == "reply" and schedule and not client_named:
-        today = min(schedule)
+    # записанному клиенту «сегодня» не навязываем: он спрашивает про свою запись (камера, цена, «ждём вас завтра»)
+    if action == "reply" and schedule and not client_named and not (a and a.get("booked_when")):
+        today = datetime.now(MSK).date()
         txt = result.get("text") or ""
         # предлагает время (есть часы), сегодня окна есть, а «сегодня» в ответе нет — правила предложат с сегодняшнего
         if schedule.get(today) and TIME_RE.search(txt) and "сегодня" not in txt.lower():
@@ -273,6 +274,9 @@ def validate(result: dict, schedule: dict | None, a: dict | None = None) -> tupl
     if re.search(r"(?:\+?7|8)[\s\-(]*9\d{2}", text):
         return False, "номер телефона в ответе"
     for m in TIME_RE.finditer(text):
+        # 16.12: «в 17:00 мск (у вас 19:00)» — местное время клиента, его по свободным окнам не проверяем
+        if re.search(r"(у\s+вас|по\s+вашему(?:\s+времени)?|ваше\w*\s+врем\w*|местн\w*(?:\s+врем\w*)?)\W{0,3}(?:в\s+)?$", text[max(0, m.start() - 25):m.start()], re.I):
+            continue
         if "." in m.group(0) and any(f"{d.day}.{d.month:02d}" == m.group(0).lstrip("0") or
                                      f"{d.day:02d}.{d.month:02d}" == m.group(0) for d in (schedule or {})):
             continue  # «18.11» — это дата, а не время
@@ -347,6 +351,7 @@ def ai_reply(name: str, dialog: list[dict], a: dict, schedule: dict | None, pric
                 _usage["fixed"] += 1
             break
         print(f"AI_REJECTED (попытка {attempt}): {why} | {str(result)[:200]}")
+        _usage["last_reject"] = why
         if attempt == 2:
             _usage["fails"] += 1
             return None
@@ -385,7 +390,8 @@ def selftest() -> dict:
     from script_engine import analyze_dialog
     now = datetime.now(MSK)
     d0 = now.date() + timedelta(days=1)
-    sched = {d0: ["11:00", "14:00", "14:30", "17:00", "19:30"], d0 + timedelta(days=1): ["13:00", "16:30", "20:00"]}
+    sched = {now.date(): [], d0: ["11:00", "14:00", "14:30", "17:00", "19:30"],
+             d0 + timedelta(days=1): ["13:00", "16:30", "20:00"]}
     out = {}
     for name, (booked_time, lines) in SELFTEST.items():
         dialog = [{"direction": "in" if ln[0] == "К" else "out", "text": ln[2:],
@@ -397,5 +403,5 @@ def selftest() -> dict:
         except Exception as e:
             r = {"action": "ошибка", "text": str(e)[:150]}
         out[name] = ({k: r.get(k) for k in ("action", "text", "date", "time", "reason", "secs")} if r
-                     else {"action": "не прошёл проверку", "why": _usage.get("last_error", "")})
+                     else {"action": "не прошёл проверку", "why": _usage.get("last_reject", "")})
     return out
