@@ -401,6 +401,29 @@ def log_booking(name: str, phone: str, chat_id: str, when: str, goal: str) -> No
             [data.get(h, "") for h in _bookings_head])
     bookings.append(data)
 
+
+def update_booking(chat_id: str, when: str, fields: dict, norm_when=None) -> bool:
+    """16.12: бот сам переносит или отменяет пробный — меняет поля строки клиента (chat_id + «Когда пробный урок»).
+    Строку ищем в самом листе, а не в кэше: Роман мог переставить строки руками. Нет нужной колонки — не создаём."""
+    global _bookings
+    sheet = _get_or_create_sheet(_spreadsheet(), BOOKINGS_SHEET, BOOKINGS_HEADERS, any_order=True)
+    values = sheet.get_all_values()
+    if not values:
+        return False
+    head = values[0]
+    norm = lambda x: re.sub(r"\s+", " ", (x or "").strip())
+    nw = norm_when or norm
+    for i, r in enumerate(values[1:], start=2):
+        row = dict(zip(head, r))
+        if norm(row.get("chat_id")) == chat_id and nw(row.get("Когда пробный урок") or "") == nw(when):
+            for k, v in fields.items():
+                if k in head:
+                    _set_cell(sheet, i, head.index(k) + 1, v)
+            _bookings = None  # перечитаем лист при следующем обращении
+            return True
+    return False
+
+
 # ---------- состояние (ключ -> значение) ----------
 
 _state = None  # key -> [номер строки, значение]

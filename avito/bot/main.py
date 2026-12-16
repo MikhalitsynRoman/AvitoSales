@@ -264,9 +264,18 @@ def norm_when(value: str) -> str:
     return f"{int(d):02d}.{int(mo):02d}.{year} {int(h):02d}:{mi}"
 
 
+# 16.12: бот сам отменяет пробный (клиент отказался) — в «Результат» пишет «Отменил (бот)»; такая строка окно не
+# занимает, напоминаний по ней нет, а событие в календаре остаётся с пометкой «❌ отменил».
+CANCELLED_RE = re.compile(r"отмен|отказ", re.I)
+
+
+def _cancelled(b: dict) -> bool:
+    return bool(CANCELLED_RE.search(b.get("Результат") or ""))
+
+
 def booked_set(exclude: frozenset = frozenset()) -> set:
     """Занятые окна «дд.мм.гггг ЧЧ:ММ» из листа «Записаны на пробный» (без exclude — записей самого клиента)."""
-    return {norm_when(b.get("Когда пробный урок", "")) for b in sheets.get_bookings()} - set(exclude)
+    return {norm_when(b.get("Когда пробный урок", "")) for b in sheets.get_bookings() if not _cancelled(b)} - set(exclude)
 
 
 def _own_keys(chat_id: str, name: str) -> frozenset:
@@ -275,9 +284,9 @@ def _own_keys(chat_id: str, name: str) -> frozenset:
     «уже занято» — занято было ею же — и перезаписал её на другое время."""
     first = (name or "").strip().lower().split()[:1]
     return frozenset(norm_when(b.get("Когда пробный урок", "")) for b in sheets.get_bookings()
-                     if (b.get("chat_id") or "").strip() == chat_id
+                     if not _cancelled(b) and ((b.get("chat_id") or "").strip() == chat_id
                      or ((b.get("chat_id") or "").strip() in ("", "—") and first
-                         and (b.get("Имя") or "").strip().lower().split()[:1] == first))
+                         and (b.get("Имя") or "").strip().lower().split()[:1] == first)))
 
 
 WEEKDAY_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
@@ -434,6 +443,9 @@ def _gcal_desc(b: dict) -> str:
     zoom = sheets.get_state("zoom_link", "")
     if zoom:
         lines.append(f"Zoom: {zoom}")
+    brief = sheets.get_state(f"brief_{chat}", "") if chat else ""
+    if brief:  # 16.12, Роман: «делай в календаре пометки» — как бот понял клиента: цель, трудности, пожелания
+        lines.append(f"\nЗаметки бота о клиенте: {brief}")
     lines.append("\nСоздано ботом из листа «Записаны на пробный». Перенести или отменить — в таблице: событие "
                  "обновится само.")
     return "\n".join(lines)
@@ -491,8 +503,14 @@ def gcal_sync(report: bool = True) -> tuple[list, list]:
     mp = _gcal_map()
     created, removed = [], []
     try:
+        for key, (dt, name, b) in current.items():  # 16.12: отменённый пробный — пометка в календаре, а не удаление
+            if _cancelled(b) and key in mp and not mp[key].get("x"):
+                gcal.set_color(cal, mp[key]["id"], "8", title="❌ отменил · " + _gcal_title(name, b.get("Класс/цель") or ""))
+                mp[key]["x"] = 1
+                sheets.set_state("gcal_map", json.dumps(mp, ensure_ascii=False))
+                removed.append(f"• {dt:%d.%m %H:%M} {name} — пометил «❌ отменил»")
         for key, (dt, name, b) in sorted(current.items(), key=lambda x: x[1][0]):
-            if key in mp or dt < now:
+            if key in mp or dt < now or _cancelled(b):
                 continue
             title = _gcal_title(name, b.get("Класс/цель") or "")
             mp[key] = {"id": gcal.create_event(cal, dt, title, _gcal_desc(b)), "when": f"{dt:%d.%m.%Y %H:%M}",
@@ -527,7 +545,7 @@ def gcal_sync(report: bool = True) -> tuple[list, list]:
     if report and (created or removed):
         tg.send_message(ADMIN_ID, "📆 Google Календарь:"
                         + (("\nДобавил пробные:\n" + "\n".join(created)) if created else "")
-                        + (("\nУбрал (записи нет в таблице):\n" + "\n".join(removed)) if removed else ""))
+                        + (("\nУбрал или пометил:\n" + "\n".join(removed)) if removed else ""))
     return created, removed
 
 
@@ -972,7 +990,29 @@ def _send_to_client(user_id: int, row_id: str, text: str, status: str) -> bool:
                 _amo_safe("ответ клиенту", amo_crm.note, lead, f"{who} в Avito:\n{text}")
         if ZOOM_MARK in text:
             _log_trial_booking(row_id, v, text)
+        else:
+            _apply_ai_cancel(row_id, v)
     return True
+
+
+def _apply_ai_cancel(row_id: str, v: dict) -> None:
+    """Ответ на отказ ушёл — отменяем пробный: «Отменил (бот)» в «Результат», окно свободно, в календаре пометка."""
+    try:
+        meta = json.loads(sheets.get_state(f"meta_{row_id}", "") or "{}")
+    except ValueError:
+        return
+    when = meta.pop("cancel", "")
+    if not when:
+        return
+    sheets.set_state(f"meta_{row_id}", json.dumps(meta, ensure_ascii=False))
+    try:
+        ok = sheets.update_booking(v["chat_id"], when, {"Результат": f"Отменил (бот, {_now()[:5]})"}, norm_when)
+    except Exception as e:
+        ok = False
+        _note_error("отмена пробного", e)
+    tg.send_message(ADMIN_ID, f"❌ {v['Имя']} ({v['Город']}) отказался от пробного {when}. "
+                    + ("Отметил «Отменил» в листе «Записаны на пробный», окно снова свободно, в календаре пометка."
+                       if ok else "Не нашёл строку в листе «Записаны на пробный» — отметьте отмену сами."))
 
 
 def _log_trial_booking(row_id: str, v: dict, text: str = "") -> None:
@@ -985,7 +1025,20 @@ def _log_trial_booking(row_id: str, v: dict, text: str = "") -> None:
     # (ответ написали руками в Telegram), берём день и время из самого сообщения со ссылкой
     guess = _time_in_text(text, datetime.now(MSK)) if text and not meta.get("book") else None
     when = meta.get("book") or (f"{guess:%d.%m.%Y %H:%M}" if guess else "время не определил — уточните в таблице")
-    if when in _own_keys(v["chat_id"], v["Имя"]):
+    moved = meta.pop("move_from", "")
+    if moved and when[:2].isdigit():
+        try:
+            if sheets.update_booking(v["chat_id"], moved, {"Когда пробный урок": when, "Дата и время": _now()[:16]},
+                                     norm_when):
+                moved = f"перенёс с {moved}"
+            else:
+                moved = ""
+        except Exception as e:
+            _note_error("перенос пробного", e)
+            moved = ""
+    if moved:
+        row_note = f"В листе «Записаны на пробный» {moved} — событие в календаре обновится само."
+    elif when in _own_keys(v["chat_id"], v["Имя"]):
         row_note = "Эта запись уже есть в листе «Записаны на пробный» — вторую строку не добавлял."
     else:
         try:
@@ -1395,9 +1448,14 @@ def handle_callback(user_id: int, cq: dict) -> None:
             a = analyze_dialog(dialog)
             own = _own_keys(v["chat_id"], v["Имя"])
             variants = _build_variants(v["Имя"], a["batch_text"] or v["Сообщение клиента"], a, own)
-            if _ai_enabled() and not _hard_manual_reason(a):
+            booked = _future_own(own)
+            a = {**a, "booked_when": booked}
+            ai = None
+            if _ai_enabled() and not _hard_manual_reason(a, True):
                 ai = ai_reply.ai_reply(v["Имя"], dialog, a, schedule(own), sheets.get_state("price_hint", ""), variants[0])
-                if ai and ai["action"] == "reply":
+                if ai and ai["action"] == "cancel" and not booked:
+                    ai["action"] = "reply"
+                if ai and ai["action"] in ("reply", "cancel"):
                     variants = [ai["text"]] + [x for x in variants if x != ai["text"]][:2]
                 elif ai and ai["action"] == "book":
                     a = {**a, "confirmed": (ai["date_obj"], ai["time"])}
@@ -1406,6 +1464,7 @@ def handle_callback(user_id: int, cq: dict) -> None:
             sheets.set_state(f"var_{row_id}", json.dumps(variants, ensure_ascii=False))
             sheets.set_state(f"vardate_{row_id}", today_str())
             _save_meta(row_id, a, own)
+            _ai_meta(row_id, ai, booked)
         else:
             variants = _variants_for(row_id, v)
         text, markup = _variant_screen(row_id, v["Имя"], variants, 0)
@@ -2005,7 +2064,11 @@ REMINDERS = (("3h", timedelta(hours=3), timedelta(hours=2), timedelta(hours=1)),
              ("30m", timedelta(minutes=30), timedelta(minutes=10), timedelta(minutes=15)))
 REMINDER_MARKS = ("Напоминаю, что", "начинаем пробное занятие")
 CANCEL_RE = re.compile(r"отмен|перенес|перенос|не\s+смож|не\s+получ|не\s+успева|не\s+прид|не\s+будем|"
-                       r"заболе|боле(ет|ю|ла|л)\b|температур|передума|нет,?\s+спасибо", re.I)
+                       r"заболе|боле(ет|ю|ла|л)\b|температур|передума|нет,?\s+спасибо|"
+                       # 16.12 клиент: «мы вчера определились с другим репетитором» — а бот прислал ссылку за 30 минут
+                       r"нашл[иа]\s+(друг|репет)|наш[её]л\s+(друг|репет)|выбрал[иа]?\s+друг|определил\w*\s+с\s+друг|"
+                       r"договорил\w*\s+с\s+друг|(пробн\w*|заняти\w*|урок\w*)\s+(нам\s+)?не\s+(нужн|надо)|"
+                       r"нам\s+не\s+нужн|не\s+актуальн", re.I)
 # наши сообщения: «в 16:00, к сожалению, не получится, могу предложить…» — не отмена; отмена — только явная
 # 19.11 Ольга: «занятие можем перенести на 21.00?» → «нет, спасибо» — любое «перенести/отменить» после ссылки = не напоминаем
 OUR_CANCEL_RE = re.compile(r"отмен|перенес|перенос", re.I)
@@ -2368,6 +2431,8 @@ def _trial_reminders(user_id: int) -> None:
     now = datetime.now(MSK)
     latest = {}  # chat_id -> (когда урок, когда записали, строка): напоминаем только о последней записи клиента
     for b in sheets.get_bookings():
+        if _cancelled(b):
+            continue
         dt = _parse_msk(b.get("Когда пробный урок", ""))
         # chat ищем только для близких уроков: подбор по имени читает переписки
         if not dt or not timedelta(0) <= dt - now <= timedelta(hours=3, minutes=5):
@@ -3057,19 +3122,46 @@ def _amo_trial_followups() -> None:
                         tg.inline_keyboard([("✅ Прошёл", f"trok:{row_id}"), ("🚫 Не пришёл", f"trno:{row_id}")]))
 
 
-def _hard_manual_reason(a: dict) -> str:
-    """Где отвечает только Роман — и модель, и правила: урок идёт, реклама, задачи/жалобы, звонок, после записи."""
+# 16.12, Роман: «бот полностью автономный, на все ситуации». С DeepSeek только жалобы, звонок и подключение к идущему
+# уроку остаются Роману; записанным клиентам (вопросы, перенос, отмена), вузу/колледжу/задачам отвечает модель.
+COMPLAINT_RE = re.compile(r"обман|жалоб|плох\w+\s+отзыв|верните|хамств|ужас|позор|мошенн|деньги\s+назад", re.I)
+
+
+def _hard_manual_reason(a: dict, ai: bool = False) -> str:
+    """Где отвечает только Роман: урок идёт, реклама, жалобы, звонок; без модели — ещё задачи/вуз и записанные."""
     if a.get("call_request"):
         return "клиент просит перезвонить"
     if a.get("connecting"):
         return "клиент на связи по уроку"
     if a.get("spam"):
         return "реклама"
-    if a.get("manual_only"):
-        return "нестандартная просьба (задача, вуз, жалоба)"
-    if a.get("link_sent") and not a.get("ack_only"):
+    if a.get("manual_only") and (not ai or COMPLAINT_RE.search(a.get("batch_text") or "")):
+        return "нестандартная просьба (задача, вуз, жалоба)" if not ai else "похоже на жалобу"
+    if a.get("link_sent") and not a.get("ack_only") and not ai:
         return "клиент уже записан"
     return ""
+
+
+def _future_own(own: frozenset) -> str:
+    """Ближайшая будущая запись клиента на пробный («дд.мм.гггг ЧЧ:ММ») или ""."""
+    now = datetime.now(MSK)
+    later = sorted(w for w in own if (d := _parse_msk(w)) and d > now - timedelta(minutes=30))
+    return later[0] if later else ""
+
+
+def _ai_meta(row_id: str, ai: dict | None, booked: str) -> None:
+    """После _save_meta: что сделать после отправки ответа модели — перенести запись или отменить её."""
+    if not ai or not booked or ai["action"] not in ("book", "cancel"):
+        return
+    try:
+        meta = json.loads(sheets.get_state(f"meta_{row_id}", "") or "{}")
+    except ValueError:
+        meta = {}
+    if ai["action"] == "cancel":
+        meta["cancel"] = booked
+    elif f"{ai['date_obj']:%d.%m.%Y} {ai['time']}" != booked:
+        meta["move_from"] = booked
+    sheets.set_state(f"meta_{row_id}", json.dumps(meta, ensure_ascii=False))
 
 
 def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_id: str, last_text: str,
@@ -3095,16 +3187,24 @@ def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_i
     # 🧠 DeepSeek отвечает по смыслу всей переписки; правила — страховка и запасной вариант, если модель
     # недоступна или её ответ не прошёл проверку (ai_reply.validate)
     human = _human_text(chat_id, dialog)
-    ai, ai_tag, hard = None, "", _hard_manual_reason(a)
+    booked = _future_own(own)
+    a = {**a, "booked_when": booked}
+    ai, ai_tag, hard = None, "", _hard_manual_reason(a, _ai_enabled())
     if allow_auto and _ai_enabled() and not hard:
         ai = ai_reply.ai_reply(name, dialog, a, schedule(own), sheets.get_state("price_hint", ""), variants[0])
+        if ai and ai["action"] == "cancel" and not booked:
+            ai["action"] = "reply"  # отменять нечего — просто вежливый ответ
+        if not ai:
+            hard = _hard_manual_reason(a)  # модель не ответила — по записанным и задачам решает Роман, как раньше
         err = ai_reply.usage().get("last_error", "")
         if not ai and ("402" in err or "401" in err) and sheets.get_state("ai_alert_day", "") != today_str():
             sheets.set_state("ai_alert_day", today_str())  # не чаще раза в день
             tg.send_message(ADMIN_ID, "⚠️ DeepSeek не отвечает: " + ("закончился баланс — пополните на "
                             "platform.deepseek.com/top_up" if "402" in err else "ключ не подходит — проверьте DEEPSEEK_API_KEY")
                             + ". Пока отвечаю клиентам по правилам.")
-    if ai and ai["action"] in ("reply", "book"):
+    if ai and ai["think"]:
+        sheets.set_state(f"brief_{chat_id}", ai["think"][:400])  # заметка о клиенте — в событие календаря
+    if ai and ai["action"] in ("reply", "book", "cancel"):
         if ai["action"] == "book":
             d, t = ai["date_obj"], ai["time"]
             draft = (confirm_block(sheets.get_state("zoom_link", ""))
@@ -3143,6 +3243,10 @@ def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_i
         card_text += f"\n\n✋ Нужен ваш ответ: {why}"
     if ai and ai.get("think"):  # Роману видно, как модель поняла переписку и почему ответила так
         card_text += f"\n\n🧠 Как понял переписку: {ai['think']}"
+    if ai and booked and ai["action"] == "cancel":
+        card_text += f"\n\n❌ После ответа отменю пробный {booked} (в таблице и календаре)."
+    elif ai and booked and ai["action"] == "book":
+        card_text += f"\n\n🔁 После ответа перенесу пробный с {booked}."
     if locked:
         card_text += "\n\n" + LOCKED_WHY + AVITO_CHAT_URL.format(chat_id)
     # без задержки отменять нечего — кнопки обычные (останутся, только если отправка вдруг не удалась)
@@ -3166,6 +3270,7 @@ def _notify_client(user_id: int, chat_id: str, name: str, city: str, avito_msg_i
     sheets.set_state(f"card_{sent.get('message_id')}", row_id)
     sheets.set_state(f"vardate_{row_id}", today_str())
     _save_meta(row_id, a, own)
+    _ai_meta(row_id, ai, booked)
     # amoCRM — до автоответа, чтобы ответ бота тоже лёг в сделку примечанием
     _amo_message(row_id, not (existing and existing["values"]["id"]), name, city, category, chat_id, a, client_text,
                  why if (allow_auto and _auto_enabled() and not auto_ok) else "")
@@ -3336,6 +3441,31 @@ def _telegram_diag() -> str:
     return "; ".join(parts)
 
 
+_selftest = {"thread": None, "out": None}
+
+
+def _maybe_ai_selftest() -> None:
+    """16.12: ai_selftest_req = 1 в «Состоянии» — один раз прогоняем ai_reply.selftest() в фоне (около 2–5 минут,
+    бот в это время работает как обычно) и пишем ответы модели в ai_selftest."""
+    import threading
+    t = _selftest["thread"]
+    if t is None:
+        if not _ai_enabled() or sheets.get_state("ai_selftest_req", "") != "1":
+            return
+        sheets.set_state("ai_selftest_req", f"идёт с {_now()}")
+        def run():
+            try:
+                _selftest["out"] = ai_reply.selftest()
+            except Exception as e:
+                _selftest["out"] = {"ошибка": str(e)[:300]}
+        _selftest["thread"] = threading.Thread(target=run, daemon=True)
+        _selftest["thread"].start()
+    elif not t.is_alive() and _selftest["out"] is not None:
+        sheets.set_state("ai_selftest", f"{_now()} " + json.dumps(_selftest["out"], ensure_ascii=False)[:45000])
+        sheets.set_state("ai_selftest_req", f"готово {_now()}")
+        _selftest["out"] = None
+
+
 def main() -> None:
     host = os.uname().nodename if hasattr(os, "uname") else "local"
     sheets.set_state("tg_diag", f"{_now()} соединение с Telegram: {_telegram_diag()}")
@@ -3435,6 +3565,7 @@ def main() -> None:
     code_sig = _code_signature()
 
     while True:
+        _maybe_ai_selftest()
         if RUN_SECONDS and _code_signature() != code_sig:
             print("Код обновился — завершаюсь, cron перезапустит с новой версией")
             break
