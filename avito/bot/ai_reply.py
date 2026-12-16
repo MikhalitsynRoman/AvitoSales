@@ -33,7 +33,8 @@ SYSTEM_PROMPT = """Ты — Роман, репетитор по профильн
 1. Прочитай ВСЮ переписку от начала до конца. Пойми, кто пишет (родитель или ученик), класс, экзамен, цель, \
 трудности, что клиент уже рассказал и о чём вы уже договорились.
 2. Найди, что клиент написал ПОСЛЕ твоего последнего сообщения: там может быть несколько вопросов или сомнений — \
-ответь на каждый, своими словами, конкретно про его ситуацию.
+ответь на каждый, своими словами, конкретно про его ситуацию. Первое предложение ответа — прямой ответ на \
+главный вопрос клиента (16.12, Роман: «ответ чётко под запрос клиента»), без вступлений и общих фраз.
 3. Не переспрашивай то, что клиент уже сказал (класс, цель, удобное время). Не повторяй свои прошлые сообщения и \
 готовые фразы — пиши так, как написал бы живой репетитор именно этому человеку. Если клиент возвращается к тому же \
 возражению — отвечай глубже, другими доводами.
@@ -80,7 +81,7 @@ SYSTEM_PROMPT = """Ты — Роман, репетитор по профильн
 "action": "reply" | "book" | "manual", "text": "сообщение клиенту (для reply)", "date": "ДД.ММ.ГГГГ (для book)", \
 "time": "ЧЧ:ММ (для book)", "reason": "коротко, почему manual"}"""
 
-_usage = {"day": "", "calls": 0, "tokens_in": 0, "tokens_out": 0, "fails": 0}
+_usage = {"day": "", "calls": 0, "tokens_in": 0, "tokens_out": 0, "fails": 0, "fixed": 0}
 
 # (23.11 ключ добавлен Романом на хостинге)
 # api-docs.deepseek.com: POST /chat/completions, Authorization: Bearer; JSON-режим — response_format json_object,
@@ -199,10 +200,12 @@ def _day_before(context: str, schedule: dict | None) -> date | None:
     return max(found)[1] if found else None
 
 
-def validate(result: dict, schedule: dict | None) -> tuple[bool, str]:
+def validate(result: dict, schedule: dict | None, a: dict | None = None) -> tuple[bool, str]:
     """Проверка ответа модели. Любое сомнение — False, тогда бот ответит по правилам."""
     action = result.get("action")
-    if action == "reply" and schedule:
+    # 16.12: клиент сам назвал день или время — отвечаем про них, «сегодня» не навязываем
+    client_named = bool(a and (a.get("day") or TIME_RE.search(a.get("batch_text") or "")))
+    if action == "reply" and schedule and not client_named:
         today = min(schedule)
         txt = result.get("text") or ""
         # предлагает время (есть часы), сегодня окна есть, а «сегодня» в ответе нет — правила предложат с сегодняшнего
@@ -274,31 +277,44 @@ def ai_reply(name: str, dialog: list[dict], a: dict, schedule: dict | None, pric
         return None
     today = datetime.now(MSK).strftime("%d.%m.%Y")
     if _usage["day"] != today:
-        _usage.update(day=today, calls=0, tokens_in=0, tokens_out=0, fails=0)
+        _usage.update(day=today, calls=0, tokens_in=0, tokens_out=0, fails=0, fixed=0)
     if _usage["calls"] >= MAX_CALLS_PER_DAY:
         return None
     _usage["calls"] += 1
     t0 = time.time()
-    try:
-        res = _call([
-            {"role": "system", "text": SYSTEM_PROMPT},
-            {"role": "user", "text": build_user_message(name, dialog, a, schedule, price_hint, rule_draft)},
-        ])
-        _usage["tokens_in"] += res.tokens_in
-        _usage["tokens_out"] += res.tokens_out
-        raw = res.text.strip()
-        raw = raw[raw.find("{"): raw.rfind("}") + 1]
-        result = json.loads(raw)
-    except Exception as e:  # сеть, ключ, неверный JSON — всё это не повод молчать: ответим по правилам
-        _usage["fails"] += 1
-        _usage["last_error"] = str(e)[:200]
-        print(f"AI_FAIL ({time.time() - t0:.1f}s): {type(e).__name__}: {str(e)[:200]}")
-        return None
-    ok, why = validate(result, schedule)
-    if not ok:
-        _usage["fails"] += 1
-        print(f"AI_REJECTED: {why} | {str(result)[:200]}")
-        return None
+    messages = [
+        {"role": "system", "text": SYSTEM_PROMPT},
+        {"role": "user", "text": build_user_message(name, dialog, a, schedule, price_hint, rule_draft)},
+    ]
+    # 16.12: ответ не прошёл проверку — раньше бот сразу брал шаблон по правилам (часто мимо вопроса клиента).
+    # Теперь один повтор: модель видит, что не так, и исправляет свой ответ; шаблон — только если и он не прошёл.
+    for attempt in (1, 2):
+        try:
+            res = _call(messages)
+            _usage["tokens_in"] += res.tokens_in
+            _usage["tokens_out"] += res.tokens_out
+            raw = res.text.strip()
+            raw = raw[raw.find("{"): raw.rfind("}") + 1]
+            result = json.loads(raw)
+        except Exception as e:  # сеть, ключ, неверный JSON — всё это не повод молчать: ответим по правилам
+            _usage["fails"] += 1
+            _usage["last_error"] = str(e)[:200]
+            print(f"AI_FAIL ({time.time() - t0:.1f}s): {type(e).__name__}: {str(e)[:200]}")
+            return None
+        ok, why = validate(result, schedule, a)
+        if ok:
+            if attempt == 2:
+                _usage["fixed"] += 1
+            break
+        print(f"AI_REJECTED (попытка {attempt}): {why} | {str(result)[:200]}")
+        if attempt == 2:
+            _usage["fails"] += 1
+            return None
+        messages += [
+            {"role": "assistant", "text": raw},
+            {"role": "user", "text": f"Этот ответ не прошёл проверку: {why}. Исправь именно это, остальное оставь "
+                                     "по смыслу (ответ по-прежнему на вопрос клиента). Ответь заново тем же JSON."},
+        ]
     result["secs"] = round(time.time() - t0, 1)
     result["think"] = str(result.get("think") or "").strip()[:500]
     return result

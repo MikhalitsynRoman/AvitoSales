@@ -1458,7 +1458,7 @@ def status_text() -> str:
         lines.append("🧠 DeepSeek: не подключён (нет ключа DEEPSEEK_API_KEY) — отвечаю по правилам")
     else:
         lines.append(f"🧠 DeepSeek: {'включён' if _ai_enabled() else 'выключен (/ai on)'} · сегодня запросов {u['calls']}, "
-                     f"не удалось {u['fails']}, токенов {u['tokens_in']}+{u['tokens_out']}")
+                     f"исправил со 2-й попытки {u.get('fixed', 0)}, не удалось {u['fails']}, токенов {u['tokens_in']}+{u['tokens_out']}")
     cal = sheets.get_state("gcal_id", "")
     extra = _gcal_read_ids()
     lines.append(f"📆 Google Календарь: {'пробные добавляю в ' + cal if cal else 'не подключён (/gcal)'}"
