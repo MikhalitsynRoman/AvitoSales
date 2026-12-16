@@ -85,9 +85,16 @@ _usage = {"day": "", "calls": 0, "tokens_in": 0, "tokens_out": 0, "fails": 0}
 # (23.11 ключ добавлен Романом на хостинге)
 # api-docs.deepseek.com: POST /chat/completions, Authorization: Bearer; JSON-режим — response_format json_object,
 # в промпте должно быть слово «json» и пример формата (есть в SYSTEM_PROMPT); content иногда приходит пустым —
-# тогда один повтор. Размышления (thinking) выключены: ответ нужен быстро и строго в JSON.
+# тогда один повтор.
+# 16.12, Роман: включить режим размышлений. thinking enabled + reasoning_effort (low/high/max, см.
+# api-docs.deepseek.com/guides/thinking_mode): модель сначала рассуждает (reasoning_content, нам не нужен), потом
+# отвечает тем же JSON. temperature в этом режиме не действует. Рассуждение занимает токены ответа и время —
+# поэтому запас max_tokens и таймаут больше. DEEPSEEK_THINKING=off в credentials/.env — вернуть как было.
 API_URL = "https://api.deepseek.com/chat/completions"
-REQUEST_TIMEOUT = 60
+THINKING = (os.getenv("DEEPSEEK_THINKING", "high") or "off").strip().lower()
+THINKING_ON = THINKING not in ("off", "none", "disabled", "0", "no")
+THINKING_EXTRA_TOKENS = 12000
+REQUEST_TIMEOUT = 180 if THINKING_ON else 60
 
 
 def available() -> bool:
@@ -107,12 +114,14 @@ def _call(messages: list[dict], max_tokens: int = 1500) -> _Result:
     body = {
         "model": MODEL_NAME,
         "messages": [{"role": m["role"], "content": m["text"]} for m in messages],
-        "temperature": 0.5,  # живее, без одних и тех же фраз; рамки держит validate
-        "max_tokens": max_tokens,
+        "temperature": 0.5,  # живее, без одних и тех же фраз; рамки держит validate (в режиме размышлений не действует)
+        "max_tokens": max_tokens + (THINKING_EXTRA_TOKENS if THINKING_ON else 0),
         "response_format": {"type": "json_object"},
-        "thinking": {"type": "disabled"},
+        "thinking": {"type": "enabled" if THINKING_ON else "disabled"},
         "stream": False,
     }
+    if THINKING_ON:
+        body["reasoning_effort"] = THINKING
     headers = {"Authorization": f"Bearer {os.environ['DEEPSEEK_API_KEY']}", "Content-Type": "application/json"}
     for attempt in (1, 2):
         resp = requests.post(API_URL, json=body, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -251,7 +260,8 @@ def ping() -> str:
             {"role": "user", "text": "проверка связи"},
         ], max_tokens=30)
         ok = "true" in res.text.lower()
-        return (f"{'работает' if ok else 'ответ странный'}, {time.time() - t0:.1f} с, модель {res.model or '?'}: "
+        return (f"{'работает' if ok else 'ответ странный'}, {time.time() - t0:.1f} с, модель {res.model or '?'}, "
+                f"размышления {THINKING if THINKING_ON else 'выкл'}: "
                 f"{res.text.strip()[:60]}")
     except Exception as e:
         return f"ошибка за {time.time() - t0:.1f} с: {type(e).__name__}: {str(e)[:200]}"
