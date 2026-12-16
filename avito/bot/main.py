@@ -236,7 +236,8 @@ def today_slots() -> str:
     return sheets.get_state("slots_text", "")
 
 
-_WHEN_RE = re.compile(r"^\s*(\d{1,2})\s*[.,/ю]\s*(\d{1,2})(?:\s*[.,/ю]\s*(\d{2,5}))?\D+?(\d{1,2})\s*[:.,]\s*(\d{2})")
+# 16.12: год может быть отделён пробелом — «13.12 2026 16.30 Я» (бот не понимал, строка уезжала в конец листа)
+_WHEN_RE = re.compile(r"^\s*(\d{1,2})\s*[.,/ю]\s*(\d{1,2})(?:(?:\s*[.,/ю]\s*|\s+)(\d{2,5}))?\D+?(\d{1,2})\s*[:.,]\s*(\d{2})")
 
 
 def norm_when(value: str) -> str:
@@ -1853,18 +1854,33 @@ def morning_summary_text() -> str:
     return "\n".join(lines)
 
 
-def maybe_tidy_bookings() -> None:
-    """Каждую ночь после 3:00 — порядок в листе «Записаны на пробный» (sheets.tidy_bookings)."""
-    today = today_str()
-    if datetime.now(MSK).hour < 3 or _same_day(sheets.get_state("tidy_date", ""), today):
-        return
-    sheets.set_state("tidy_date", today)  # сначала отметка: при сбое не повторяем каждую минуту
+TIDY_DAY_EVERY = 600  # днём проверяем порядок в листе записей раз в 10 минут
+_tidy_day = {"t": 0.0}  # время последней дневной проверки + подпись листа (sheets.tidy_bookings)
 
-    def key(raw: str) -> str:
-        dt = _parse_msk(raw)
-        return dt.strftime("%Y-%m-%d %H:%M") if dt else "9999 " + (raw or "")
-    removed, total = sheets.tidy_bookings(key)
-    sheets.set_state("tidy_last", f"{_now()}: удалил пустых строк {removed}, записей {total}, отсортировал по дате")
+
+def _booking_sort_key(raw: str) -> str:
+    dt = _parse_msk(raw)
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else "9999 " + (raw or "")
+
+
+def maybe_tidy_bookings() -> None:
+    """Порядок в листе «Записаны на пробный» (sheets.tidy_bookings).
+    Ночью после 3:00 — раз в сутки: убрать пустые строки и отсортировать по дате пробного.
+    16.12, Роман: «чтобы все пробные сортировались по дате автоматически» — днём раз в 10 минут тоже сортируем,
+    но пустые строки не трогаем и сортируем, только если лист не менялся с прошлой проверки: пока Светлана
+    вписывает новую запись, строки под ней не прыгают."""
+    today = today_str()
+    if datetime.now(MSK).hour >= 3 and not _same_day(sheets.get_state("tidy_date", ""), today):
+        sheets.set_state("tidy_date", today)  # сначала отметка: при сбое не повторяем каждую минуту
+        removed, total, _ = sheets.tidy_bookings(_booking_sort_key)
+        sheets.set_state("tidy_last", f"{_now()}: удалил пустых строк {removed}, записей {total}, отсортировал по дате")
+        return
+    if time.time() - _tidy_day["t"] < TIDY_DAY_EVERY:
+        return
+    _tidy_day["t"] = time.time()
+    _, total, moved = sheets.tidy_bookings(_booking_sort_key, remove_empty=False, stable=_tidy_day)
+    if moved:
+        sheets.set_state("tidy_day_last", f"{_now()}: отсортировал по дате ({total} записей)")
 
 
 def maybe_morning_summary() -> None:

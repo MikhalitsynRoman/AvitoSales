@@ -326,21 +326,30 @@ def update_contact_status(row_id: str, status: str, new_draft: str | None = None
 _bookings = None  # строки листа «Записаны на пробный» (в памяти, как и остальные листы)
 
 
-def tidy_bookings(sort_key) -> tuple[int, int]:
+def tidy_bookings(sort_key, remove_empty: bool = True, stable: dict | None = None) -> tuple[int, int, bool]:
     """04.12, Роман: «каждую ночь — сортировка по дате пробного и без пустых строк». Удаляет строки без имени и без
     времени (остаётся только chat_id/«—» — так выглядят строки, очищенные руками), затем сортирует остальные по
     sort_key(«Когда пробный урок») средствами Google (строки переезжают вместе с цветами и пометками).
-    Сортируем через временный столбец справа и сразу его удаляем. Возвращает (удалено строк, всего записей)."""
+    Сортируем через временный столбец справа и сразу его удаляем.
+    16.12: remove_empty=False — только сортировка (днём). stable — словарь, где между вызовами хранится подпись листа:
+    сортируем, только если лист с прошлого вызова не менялся (никто не печатает в нём прямо сейчас).
+    Возвращает (удалено строк, всего записей, переставляли ли строки)."""
     global _bookings
     ss = _spreadsheet()
     ws = ss.worksheet(BOOKINGS_SHEET)
     vals = ws.get_all_values()
     if len(vals) < 2:
-        return 0, 0
+        return 0, 0, False
     head = vals[0]
     iw, ina = head.index("Когда пробный урок"), head.index("Имя")
+    if stable is not None:
+        sig = hash(tuple(tuple(r) for r in vals))
+        changed, stable["sig"] = stable.get("sig") != sig, sig
+        keys = [sort_key(r[iw]) for r in vals[1:] if r[iw].strip()]
+        if changed or keys == sorted(keys):
+            return 0, len(vals) - 1, False
     empty = [i for i, r in enumerate(vals) if i > 0 and not r[iw].strip()
-             and not r[ina].strip().strip("—").strip()]
+             and not r[ina].strip().strip("—").strip()] if remove_empty else []
     if empty:
         ss.batch_update({"requests": [{"deleteDimension": {"range": {
             "sheetId": ws.id, "dimension": "ROWS", "startIndex": i, "endIndex": i + 1}}}
@@ -348,7 +357,8 @@ def tidy_bookings(sort_key) -> tuple[int, int]:
         vals = ws.get_all_values()
     n, ncol = len(vals), len(head)
     keys = [sort_key(r[iw]) for r in vals[1:]]
-    if n > 2 and keys != sorted(keys):
+    moved = n > 2 and keys != sorted(keys)
+    if moved:
         if ws.col_count < ncol + 1:
             ws.add_cols(1)
         try:
@@ -365,8 +375,9 @@ def tidy_bookings(sort_key) -> tuple[int, int]:
             if ws.col_count > ncol:
                 ss.batch_update({"requests": [{"deleteDimension": {"range": {
                     "sheetId": ws.id, "dimension": "COLUMNS", "startIndex": ncol, "endIndex": ws.col_count}}}]})
-    _bookings = None  # перечитаем лист при следующем обращении
-    return len(empty), n - 1
+    if moved or empty:
+        _bookings = None  # перечитаем лист при следующем обращении
+    return len(empty), n - 1, moved
 _bookings_head = list(BOOKINGS_HEADERS)  # порядок колонок в листе: 16.11 «Класс/цель» перенесли во 2-й столбец
 
 
